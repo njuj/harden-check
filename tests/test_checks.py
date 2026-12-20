@@ -137,6 +137,12 @@ class FirewallRulesAndListeners(unittest.TestCase):
         c = run(self.snap("Missing"))["firewall-rules"]
         self.assertEqual((c.status, c.severity, c.fix.risk), ("fail", "low", "safe"))
 
+    def test_rule_names_are_not_wildcards(self):
+        s = self.snap("NotSigned")
+        s["ps"]["fwrules"][-1]["id"] = "*"
+        f = run(s)["firewall-rules"].fix
+        self.assertEqual((f.apply, f.undo), ("Disable-NetFirewallRule -Name '`*'", "Enable-NetFirewallRule -Name '`*'"))
+
     def test_program_folders_are_not_flagged(self):
         self.assertEqual(run(hardened())["firewall-rules"].detail, "none")
 
@@ -188,6 +194,37 @@ class Unknown(unittest.TestCase):
         self.assertEqual(c.status, "unknown")
         self.assertIn("crashed", c.detail)
 
+    def test_a_value_the_scan_could_not_read_decides_nothing(self):
+        base = {c.id: c.status for c in C.evaluate(hardened())}
+        for path in C.REG_PATHS:
+            with self.subTest(path=path):
+                changed = {c.id: c.status for c in C.evaluate(_broken(path, C.DENIED)) if c.status != base[c.id]}
+                self.assertEqual({s for s in changed.values() if s != "unknown"}, set(), changed)
+        c = run(_broken(C.R["wdigest"], C.DENIED))["wdigest"]
+        self.assertEqual((c.status, c.title, c.fix), ("unknown", "WDigest plain-text passwords", None))
+        self.assertIn("UseLogonCredential", c.detail)
+
+    def test_defender_settings_it_did_not_report_are_unknown(self):
+        for section, key, cid in (("mp", "realtime", "defender"), ("mppref", "maps", "cloud"), ("mppref", "pua", "pua"),
+                                  ("mppref", "netprot", "network-protection"), ("mppref", "cfa", "controlled-folders")):
+            with self.subTest(cid):
+                s = hardened()
+                s["ps"][section][key] = None
+                self.assertEqual(run(s)[cid].status, "unknown")
+
+    def test_smb1_server_unread_is_unknown(self):
+        s = _broken(C.R["smb1_client"], 4)
+        s["ps"]["smbs"] = {"error": "Access denied"}
+        self.assertEqual(run(s)["smb1"].status, "unknown")
+        s["reg"][C.R["smb1_client"]] = 2
+        self.assertEqual(run(s)["smb1"].status, "fail")         # what was read is still enough to fail it
+
+    def test_exclusions_need_administrator_whatever_the_language(self):
+        s = hardened()
+        s["elevated"] = False
+        s["ps"]["mppref"]["excl_path"] = ["Nicht verfuegbar: nur Administratoren"]
+        self.assertEqual(run(s)["exclusions"].status, "unknown")
+
     def test_other_antivirus_primary(self):
         s = hardened()
         s["ps"]["mp"]["mode"] = "Passive Mode"
@@ -232,10 +269,24 @@ class FixValues(unittest.TestCase):
         f = run(s)["remote-registry"].fix
         self.assertEqual(f.undo, "Set-Service -Name 'RemoteRegistry' -StartupType Automatic; Start-Service -Name 'RemoteRegistry'")
 
-    def test_wifi_names_are_quoted(self):
+    def test_wifi_names_reach_netsh_as_one_literal(self):
         s = hardened()
-        s["ps"]["wlan"].append({"name": 'Cafe "Free"', "auth": "open", "mode": "auto"})
-        self.assertIn('name="Cafe Free" connectionmode=manual', run(s)["wifi-open"].fix.apply)
+        s["ps"]["wlan"].append({"name": "Joe's $(cafe)", "auth": "open", "mode": "auto"})
+        self.assertIn("netsh wlan set profileparameter 'name=Joe''s $(cafe)' connectionmode=manual | Out-Null; "
+                      "if ($LASTEXITCODE)", run(s)["wifi-open"].fix.apply)
+
+    def test_wifi_name_netsh_cannot_take_is_left_to_the_user(self):
+        s = hardened()
+        s["ps"]["wlan"] += [{"name": 'Cafe "Free"', "auth": "open", "mode": "auto"},
+                            {"name": "Cafe Free", "auth": "WPA2PSK", "mode": "auto"}]
+        c = run(s)["wifi-open"]
+        self.assertIsNone(c.fix)                             # dropping the quotes would change the other profile
+        self.assertIn('Cafe "Free"', c.manual)
+
+    def test_each_native_command_is_checked(self):
+        f = run(_broken(C.R["startopts"], " TESTSIGNING DISABLE_INTEGRITY_CHECKS"))["boot-options"].fix
+        for script in (f.apply, f.undo):
+            self.assertEqual(script.count("bcdedit /set"), script.count("if ($LASTEXITCODE)"))
 
 
 def _broken(path, value):

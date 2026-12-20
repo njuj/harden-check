@@ -86,9 +86,28 @@ NETBT = r"HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcp
 REG_PATHS = list(R.values())
 
 
+# control characters, Unicode line breaks and bidi controls
+_CONTROL = re.compile("([\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069])")
+_QUOTES = re.compile("(['\u2018\u2019\u201a\u201b])")        # PowerShell ends a single-quoted string on any of these
+
+
 def q(s) -> str:
-    """A PowerShell single-quoted literal."""
-    return "'" + str(s).replace("'", "''") + "'"
+    """A PowerShell single-quoted literal. Control and bidi characters are written as [char] codes, so a value
+    stays on its line and the script reads the way it runs."""
+    s = str(s)
+    if not _CONTROL.search(s):
+        return "'" + _QUOTES.sub(r"\1\1", s) + "'"
+    return "(" + " + ".join(["''"] + [f"[char]0x{ord(p):04x}" if _CONTROL.fullmatch(p) else q(p)
+                                      for p in _CONTROL.split(s) if p]) + ")"
+
+
+def printable(s) -> str:
+    """Text read from the PC with control and bidi characters escaped, for the terminal and script comments."""
+    return _CONTROL.sub(lambda m: m.group().encode("unicode_escape").decode(), str(s))
+
+
+class Unreadable(Exception):
+    """A registry value the scan was not allowed to read."""
 
 
 def ps_key(key: str, sid: str | None) -> str:
@@ -109,17 +128,17 @@ def reg_fix(snap, path: str, value, risk="safe", note="", reboot=False, current=
     key, _, name = path.rpartition("\\")
     k = ps_key(key, snap.get("user_sid"))
     current = snap["reg"].get(path) if current is ... else current
+    if current == DENIED:
+        raise Unreadable(path)
     if current is None:
         undo = f"Remove-ItemProperty -LiteralPath {q(k)} -Name {q(name)} -ErrorAction SilentlyContinue"
-    elif current == DENIED:
-        undo = f"# {name}: the scan could not read the old value; set it back by hand if needed"
     else:
         undo = _set(k, name, current)
     return Fix(risk, _set(k, name, value), undo, note, reboot)
 
 
-def mp_fix(param: str, value: int, current, risk="safe", note="") -> Fix:
-    undo = f"Set-MpPreference -{param} {current}" if isinstance(current, int) else f"# {param} was not readable"
+def mp_fix(param: str, value: int, current: int, risk="safe", note="") -> Fix:
+    undo = f"Set-MpPreference -{param} {int(current)}"
     # Set-MpPreference reports success even when a policy overrides it: check it took
     apply = (f"Set-MpPreference -{param} {value}; if ([int](Get-MpPreference).{param} -ne {value}) "
              f"{{ throw 'not applied: a policy or another antivirus controls this setting' }}")
@@ -136,7 +155,15 @@ def service_fix(svc: dict, risk="safe", note="") -> Fix:
 
 
 def reg(snap, key):
-    return snap["reg"].get(R[key])
+    v = snap["reg"].get(R[key])
+    if v == DENIED:
+        raise Unreadable(R[key])
+    return v
+
+
+def native(cmd: str) -> str:
+    """A native command whose failure stops the step: $LASTEXITCODE only holds the last command's code."""
+    return f"{cmd} | Out-Null; if ($LASTEXITCODE) {{ throw '{cmd.split()[0]} exited with code ' + $LASTEXITCODE }}"
 
 
 def ps(snap, section):
@@ -166,8 +193,8 @@ def firewall(snap):
                                            allow and f"allows all inbound connections on: {', '.join(allow)}"]))
         names = ", ".join(q(n) for n in sorted(set(off + allow)))
         prev = {p["name"]: p for p in profiles}
-        undo = "; ".join(f"Set-NetFirewallProfile -Profile {q(n)} -Enabled {prev[n]['enabled']} "
-                         f"-DefaultInboundAction {prev[n]['inbound']}" for n in sorted(set(off + allow)))
+        undo = "; ".join(f"Set-NetFirewallProfile -Profile {q(n)} -Enabled {q(prev[n]['enabled'])} "
+                         f"-DefaultInboundAction {q(prev[n]['inbound'])}" for n in sorted(set(off + allow)))
         c.fix = Fix("safe", f"Set-NetFirewallProfile -Profile {names} -Enabled True -DefaultInboundAction Block", undo)
     else:
         c.detail = "on for all profiles, inbound blocked unless a rule allows it"
@@ -181,6 +208,11 @@ def _rule_fields(raw: str) -> dict:
         if sep:
             out.setdefault(k, v)
     return out
+
+
+def _rule_name(rule_id: str) -> str:
+    # -Name takes wildcards: a rule named * would otherwise disable, and its undo enable, every rule
+    return q(re.sub(r"([*?\[\]`])", r"`\1", rule_id))
 
 
 def firewall_rules(snap):
@@ -206,14 +238,14 @@ def firewall_rules(snap):
         c.status = "fail"
         c.detail = f"{len(bad)} rule(s) let unsigned programs in user folders accept connections: " + \
                    ", ".join(sorted({os.path.basename(e['app']) for e in bad}))
-        c.fix = Fix("caution", "; ".join(f"Disable-NetFirewallRule -Name {q(e['id'])}" for e in bad),
-                    "; ".join(f"Enable-NetFirewallRule -Name {q(e['id'])}" for e in bad),
+        c.fix = Fix("caution", "; ".join(f"Disable-NetFirewallRule -Name {_rule_name(e['id'])}" for e in bad),
+                    "; ".join(f"Enable-NetFirewallRule -Name {_rule_name(e['id'])}" for e in bad),
                     "disables (not deletes) the rules; a game or tool you trust may then fail to host or connect in")
     elif gone:
         c.status, c.severity = "fail", "low"
         c.detail = f"{len(gone)} rule(s) point at programs that no longer exist (leftovers)"
-        c.fix = Fix("safe", "; ".join(f"Disable-NetFirewallRule -Name {q(e['id'])}" for e in gone),
-                    "; ".join(f"Enable-NetFirewallRule -Name {q(e['id'])}" for e in gone))
+        c.fix = Fix("safe", "; ".join(f"Disable-NetFirewallRule -Name {_rule_name(e['id'])}" for e in gone),
+                    "; ".join(f"Enable-NetFirewallRule -Name {_rule_name(e['id'])}" for e in gone))
     else:
         c.detail = f"{len(signed)} rule(s) for signed programs in user folders" if signed else "none"
     return c
@@ -254,7 +286,7 @@ def smb1(snap):
         on.append("client")
     if feat.get("SMB1Protocol") == "Enabled" and not on:
         on.append("feature installed")
-    if server is None and client == DENIED:
+    if not on and (server is None or client == DENIED):
         c.status = "unknown"
     elif on:
         c.status, c.detail = "fail", "on: " + ", ".join(on)
@@ -456,19 +488,21 @@ def wifi(snap):
         return c
     bad = [p for p in profiles if p["auth"].lower() == "open" and p["mode"].lower() == "auto"]
     c.items = [p["name"] for p in bad]
+    # Windows PowerShell 5.1 can't hand netsh an argument holding a quote, or ending in a backslash, intact
+    scripted = [n for n in c.items if '"' not in n and not n.endswith("\\")]
     if bad:
         c.status, c.detail = "fail", ", ".join(c.items)
-        c.fix = Fix("safe", "; ".join(f"netsh wlan set profileparameter name={_cmd_arg(p['name'])} connectionmode=manual | Out-Null"
-                                      for p in bad),
-                    "; ".join(f"netsh wlan set profileparameter name={_cmd_arg(p['name'])} connectionmode=auto | Out-Null"
-                              for p in bad))
+        if scripted:
+            c.fix = Fix("safe", "; ".join(native(f"netsh wlan set profileparameter {q('name=' + n)} connectionmode=manual")
+                                          for n in scripted),
+                        "; ".join(native(f"netsh wlan set profileparameter {q('name=' + n)} connectionmode=auto")
+                                  for n in scripted))
+        if len(scripted) < len(bad):
+            c.manual = ("Settings > Network & internet > Wi-Fi > Manage known networks: turn off connect automatically "
+                        "for " + ", ".join(n for n in c.items if n not in scripted))
     else:
         c.detail = f"{len(profiles)} saved network(s), none open with auto-connect" if profiles else "no saved Wi-Fi"
     return c
-
-
-def _cmd_arg(s: str) -> str:
-    return '"' + s.replace('"', '') + '"'
 
 
 SECURITY_SITES = re.compile(
@@ -604,7 +638,7 @@ def defender(snap):
               why="real-time protection is what scans files as they arrive; malware's first step is turning it off")
     mp = ps(snap, "mp")
     primary = _defender_primary(snap)
-    if not mp or primary is None:
+    if not mp or primary is None or mp.get("realtime") is None:
         c.status = "unknown"
     elif not primary:
         c.status, c.detail = "info", f"another antivirus is primary (Defender mode: {mp['mode']})"
@@ -649,9 +683,9 @@ def cloud(snap):
     c = Check("cloud", "device", "Defender cloud protection", severity="medium",
               why="cloud protection blocks brand-new malware in seconds instead of waiting for the next signature update")
     p = _pref(snap)
-    if p is None:
+    if p is None or not isinstance(p.get("maps"), int):
         c.status = "info" if _defender_primary(snap) is False else "unknown"
-    elif p.get("maps") == 0:
+    elif p["maps"] == 0:
         c.status, c.detail = "fail", "off"
         c.fix = mp_fix("MAPSReporting", 2, p["maps"])
     else:
@@ -663,11 +697,11 @@ def pua(snap):
     c = Check("pua", "device", "Blocking of potentially unwanted apps", severity="medium",
               why="blocks bundled adware, crypto miners and the 'free FPS booster' class of download")
     p = _pref(snap)
-    if p is None:
+    if p is None or not isinstance(p.get("pua"), int):
         c.status = "info" if _defender_primary(snap) is False else "unknown"
-    elif p.get("pua") != 1:
-        c.status, c.detail = "fail", {0: "off", 2: "audit only"}.get(p.get("pua"), "off")
-        c.fix = mp_fix("PUAProtection", 1, p.get("pua"))
+    elif p["pua"] != 1:
+        c.status, c.detail = "fail", {0: "off", 2: "audit only"}.get(p["pua"], "off")
+        c.fix = mp_fix("PUAProtection", 1, p["pua"])
     else:
         c.detail = "on"
     return c
@@ -677,11 +711,11 @@ def network_protection(snap):
     c = Check("network-protection", "device", "Defender network protection", severity="low",
               why="blocks connections to known malicious and phishing hosts from every app, not only the browser")
     p = _pref(snap)
-    if p is None:
+    if p is None or not isinstance(p.get("netprot"), int):
         c.status = "info" if _defender_primary(snap) is False else "unknown"
-    elif p.get("netprot") != 1:
-        c.status, c.detail = "fail", {2: "audit only"}.get(p.get("netprot"), "off")
-        c.fix = mp_fix("EnableNetworkProtection", 1, p.get("netprot"))
+    elif p["netprot"] != 1:
+        c.status, c.detail = "fail", {2: "audit only"}.get(p["netprot"], "off")
+        c.fix = mp_fix("EnableNetworkProtection", 1, p["netprot"])
     else:
         c.detail = "on"
     return c
@@ -713,7 +747,8 @@ def exclusions(snap):
         c.status = "info" if _defender_primary(snap) is False else "unknown"
         return c
     paths, procs, exts = p.get("excl_path") or [], p.get("excl_process") or [], p.get("excl_ext") or []
-    if not _excl_readable(paths + procs + exts):
+    # a standard user gets a message in place of the list, "N/A: ..." in English and possibly translated elsewhere
+    if not snap.get("elevated") or not _excl_readable(paths + procs + exts):
         c.status, c.detail = "unknown", "only administrators can read exclusions"
         return c
     def risky_path(x):
@@ -814,13 +849,13 @@ def controlled_folders(snap):
     c = Check("controlled-folders", "device", "Controlled folder access (ransomware protection)", status="info",
               why="only trusted apps may change Documents, Pictures, Desktop: ransomware can't encrypt them")
     p = _pref(snap)
-    if p is None:
+    if p is None or not isinstance(p.get("cfa"), int):
         c.status = "info" if _defender_primary(snap) is False else "unknown"
-    elif p.get("cfa") == 1:
+    elif p["cfa"] == 1:
         c.status, c.detail = "pass", "on"
     else:
         c.detail = "off"
-        c.fix = mp_fix("EnableControlledFolderAccess", 1, p.get("cfa"), "caution",
+        c.fix = mp_fix("EnableControlledFolderAccess", 1, p["cfa"], "caution",
                        "unknown programs can no longer save into Documents/Desktop until you allow them")
     return c
 
@@ -867,8 +902,8 @@ def accounts(snap):
     on = [u for u in users if u["enabled"]]
     if on:
         c.status, c.detail = "fail", "enabled: " + ", ".join(u["name"] for u in on)
-        apply = "; ".join(f"Get-LocalUser | Where-Object {{ $_.SID.Value -like '*-{u['rid']}' }} | Disable-LocalUser" for u in on)
-        undo = "; ".join(f"Get-LocalUser | Where-Object {{ $_.SID.Value -like '*-{u['rid']}' }} | Enable-LocalUser" for u in on)
+        apply = "; ".join(f"Get-LocalUser | Where-Object {{ $_.SID.Value -like '*-{int(u['rid'])}' }} | Disable-LocalUser" for u in on)
+        undo = "; ".join(f"Get-LocalUser | Where-Object {{ $_.SID.Value -like '*-{int(u['rid'])}' }} | Enable-LocalUser" for u in on)
         c.fix = Fix("caution", apply, undo, "if you sign in with the built-in Administrator itself, create another admin account first")
     else:
         c.detail = "both disabled"
@@ -958,11 +993,11 @@ def boot_options(snap):
         c.status, c.detail = "fail", ", ".join(bad)
         apply, undo = [], []
         if "TESTSIGNING" in opts:
-            apply.append("bcdedit /set testsigning off | Out-Null"); undo.append("bcdedit /set testsigning on | Out-Null")
+            apply.append(native("bcdedit /set testsigning off")); undo.append(native("bcdedit /set testsigning on"))
         if "DISABLE_INTEGRITY_CHECKS" in opts:
-            apply.append("bcdedit /set nointegritychecks off | Out-Null"); undo.append("bcdedit /set nointegritychecks on | Out-Null")
+            apply.append(native("bcdedit /set nointegritychecks off")); undo.append(native("bcdedit /set nointegritychecks on"))
         if "NOEXECUTE=ALWAYSOFF" in opts:
-            apply.append("bcdedit /set nx OptIn | Out-Null"); undo.append("bcdedit /set nx AlwaysOff | Out-Null")
+            apply.append(native("bcdedit /set nx OptIn")); undo.append(native("bcdedit /set nx AlwaysOff"))
         c.fix = Fix("caution", "; ".join(apply), "; ".join(undo), "a test-signed driver you installed on purpose stops loading",
                     reboot=True)
     else:
@@ -976,8 +1011,6 @@ def secure_boot(snap):
     v = reg(snap, "secureboot")
     if v == 1:
         c.detail = "on"
-    elif v == DENIED:
-        c.status = "unknown"
     else:
         c.status, c.detail = "fail", "off or not supported"
         c.manual = "turn it on in the UEFI/BIOS setup (Boot > Secure Boot); needs UEFI mode, not legacy/CSM"
@@ -1120,10 +1153,17 @@ CHECKS = [firewall, firewall_rules, listening, smb1, smb_signing, smb_guest, llm
 
 
 def evaluate(snap) -> list[Check]:
+    readable = {**snap, "reg": {k: None if v == DENIED else v for k, v in snap["reg"].items()}}
     out = []
     for fn in CHECKS:
         try:
-            out.append(fn(snap))
+            try:
+                out.append(fn(snap))
+            except Unreadable as e:
+                c = fn(readable)                # run again with the value counted as absent, only for the check's name
+                name = str(e).rpartition("\\")[2]
+                out.append(Check(c.id, c.area, c.title, "unknown", c.severity, f"{name} could not be read (access denied)",
+                                 c.why))
         except Exception as e:                  # a surprising snapshot must never look like a pass
             out.append(Check(fn.__name__.replace("_", "-"), "device", fn.__name__, "unknown",
                              detail=f"check crashed: {type(e).__name__}: {e}"))

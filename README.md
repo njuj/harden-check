@@ -119,17 +119,44 @@ snapshot holds your user folder paths and DNS servers: don't post it publicly.
 
 Exit codes: `0` no high or critical failure, `1` a high or critical check failed, `2` could not scan.
 
+## Safety and limits
+
+- **Read-only scan.** It reads the registry and runs one PowerShell script that only reads; besides the files
+  you ask for (`--fix`, `--save-snapshot`) it writes only a temporary folder for `netsh wlan export`, deleted
+  at once. Nothing changes until you run `harden.ps1` yourself.
+- **Names can't become code.** Wi-Fi names, exclusions, firewall rule and profile names and registry strings
+  go into the scripts as single-quoted literals, with every quote character PowerShell ends a string on
+  (' and U+2018 to U+201B) doubled and control, line-break and bidi characters written as `[char]` codes.
+  Wildcard characters in firewall rule names are escaped, so a rule named `*` can't stand for all of them. A
+  Wi-Fi name with a `"` (or ending in `\`) can't be passed to netsh intact from Windows PowerShell 5.1; it
+  is left to you, with the place to click.
+- **Each step stops at its first error**, and netsh and bcdedit are checked by exit code, so `ok` means every
+  command in the step worked. One failed step doesn't stop the others.
+- **Not read is never a pass.** A section a cmdlet couldn't read, a registry value the scan wasn't allowed to
+  read, or a Defender setting Defender didn't report puts the check under NOT READ, with no fix. Defender
+  exclusions are only read elevated.
+- **The report escapes control and bidi characters** in anything read from the PC, so a Wi-Fi or share name
+  can't move the cursor, retitle the terminal or reverse a line. `--json` escapes everything outside ASCII.
+
+Known limits: the undo removes a registry value the fix added but not a key it had to create (an empty
+policy key stays); registry values are written back as DWORD or string (all values the fixes touch had one
+of those types on the test PC); signature updates and process-creation auditing are not undone, and a
+service that was "Automatic (Delayed Start)" is set back to Automatic (whether the delay stays was not
+checked); with the WLAN service stopped the Wi-Fi check sees no profiles; errors PowerShell prints while a
+script runs are not escaped; only tried on English Windows.
+
 ## Tests
 
 ```powershell
 python -m unittest discover -s tests -t .
 ```
 
-34 tests: every check fed a hardened snapshot with one setting broken (57 cases) must fail that check and only
+49 tests: every check fed a hardened snapshot with one setting broken (57 cases) must fail that check and only
 that check, at the right severity, with the right fix level. Also undo values (old value back, missing value
 removed again, user settings written to the scanned user's hive even when an admin account runs the script),
-quoting of hostile names, scripts parsed by PowerShell's own parser, the command line, and a live scan on
-Windows. CI runs them on Ubuntu and Windows (Python 3.10 and 3.13), plus the apply-and-undo round trip above.
+values the scan could not read, hostile names (PowerShell's own parser must find no command in them and read
+each literal back as the original name; nothing is run), the command line, and a live scan on Windows. CI runs
+them on Ubuntu and Windows (Python 3.10 and 3.13), plus the apply-and-undo round trip above.
 
 ## License
 

@@ -52,7 +52,7 @@ def _os_name(snap) -> str:
     if (snap.get("build") or 0) >= 22000:
         product = product.replace("Windows 10", "Windows 11")       # Windows 11 still reports "Windows 10" here
     ver, ubr = r.get(C.R["display"]), r.get(C.R["ubr"])
-    return f"{product} {ver or ''} ({snap.get('build')}{f'.{ubr}' if ubr else ''})".replace("  ", " ")
+    return C.printable(f"{product} {ver or ''} ({snap.get('build')}{f'.{ubr}' if ubr else ''})".replace("  ", " "))
 
 
 def render(snap, results, color: bool, show_all: bool, seconds: float, level: str) -> str:
@@ -73,21 +73,21 @@ def render(snap, results, color: bool, show_all: bool, seconds: float, level: st
             continue
         out.append(paint(f" {area.upper()}", "bold"))
         for c in mine:
-            out.append(f"  {paint(c.severity.upper().ljust(8), c.severity)} {c.title}: {c.detail}")
+            out.append(f"  {paint(c.severity.upper().ljust(8), c.severity)} {c.title}: {C.printable(c.detail)}")
             out.append(paint(f"           {c.why}", "dim"))
             for item in [i for i in c.items if isinstance(i, str)][:6]:
-                out.append(paint(f"           - {item}", "dim"))
+                out.append(paint(f"           - {C.printable(item)}", "dim"))
             if c.fix:
                 out.append(f"           fix ({c.fix.risk}{', needs restart' if c.fix.reboot else ''}, in --fix script)" +
                            (paint(f": {c.fix.note}", "dim") if c.fix.note else ""))
             elif c.manual:
-                out.append(f"           fix (by hand): {c.manual}")
+                out.append(f"           fix (by hand): {C.printable(c.manual)}")
         out.append("")
     info = [c for c in results if c.status == "info" and c.detail]
     if info:
         out.append(paint(" GOOD TO KNOW", "bold"))
         for c in info:
-            out.append(f"  {c.title}: " + paint(c.detail, "dim"))
+            out.append(f"  {c.title}: " + paint(C.printable(c.detail), "dim"))
         out.append("")
     if unknown:
         out.append(paint(" NOT READ", "bold"))
@@ -96,7 +96,7 @@ def render(snap, results, color: bool, show_all: bool, seconds: float, level: st
     passed = [c for c in results if c.status == "pass"]
     if show_all and passed:
         out.append(paint(" PASSED", "bold"))
-        out += [f"  {paint('ok', 'ok')}  {c.title}: " + paint(c.detail, "dim") for c in passed]
+        out += [f"  {paint('ok', 'ok')}  {c.title}: " + paint(C.printable(c.detail), "dim") for c in passed]
         out.append("")
     parts = []
     for area in ("network", "device"):
@@ -130,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.snapshot:
             snap = json.loads(args.snapshot.read_text(encoding="utf-8"))
+            if not (isinstance(snap, dict) and isinstance(snap.get("reg"), dict) and isinstance(snap.get("ps"), dict)):
+                raise ValueError(f"{args.snapshot} is not a harden-check snapshot")
         else:
             from . import gather
             snap = gather.snapshot()

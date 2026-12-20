@@ -10,8 +10,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from hardencheck import checks as C, fixes
+from hardencheck import checks as C, fixes, gather
 from hardencheck.cli import main
 from tests.snap import hardened
 
@@ -29,6 +30,28 @@ def weak():
     s["ps"]["adapters"][0]["netbios"] = 0
     s["ps"]["users"][0]["enabled"] = True
     return s
+
+
+APP = r"C:\Users\Public\AppData\tool.exe"
+# Names a local user, a nearby hotspot or malware can choose. Each tries to leave its literal and run Invoke-Pwned.
+HOSTILE = ["cafe$(Invoke-Pwned)", "cafe`\"; Invoke-Pwned; \"", "a\u2019; Invoke-Pwned; \u2019", "b\u2018; Invoke-Pwned; \u201b",
+           "c\nInvoke-Pwned\n", "d\rInvoke-Pwned", "e\u202e; Invoke-Pwned", "f'; Invoke-Pwned; '"]
+
+
+def hostile():
+    s = weak()
+    s["ps"]["wlan"] += [{"name": n, "auth": "open", "mode": "auto"} for n in HOSTILE]
+    s["ps"]["mppref"]["excl_path"] = ["C:\\Users\\Public\\" + n for n in HOSTILE]
+    s["ps"]["fwrules"] += [{"id": n, "rule": f"v2.10|Action=Allow|Active=TRUE|Dir=In|App={APP}|Name=x|"} for n in HOSTILE]
+    s["reg"][C.R["smartscreen"]] = HOSTILE[2]
+    s["reg"][C.R["smartscreen_policy"]] = 0
+    s["ps"]["fw"][0].update(enabled="False", inbound=HOSTILE[5])
+    return s
+
+
+def powershell(code):
+    return subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", code], capture_output=True,
+                          text=True, encoding="utf-8")
 
 
 def cli(*argv):
@@ -86,6 +109,59 @@ class Scripts(unittest.TestCase):
             shutil.rmtree(d)
 
 
+class HostileNames(unittest.TestCase):
+    def test_every_quote_powershell_ends_a_string_on_is_doubled(self):
+        self.assertEqual(C.q("a'b\u2018c\u2019d\u201ae\u201bf"), "'a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bf'")
+
+    def test_line_breaks_and_bidi_controls_become_char_codes(self):
+        self.assertEqual(C.q("a\nb\u202e"), "('' + 'a' + [char]0x000a + 'b' + [char]0x202e)")
+
+    def test_names_stay_inside_the_comment_listing(self):
+        results = C.evaluate(hostile())
+        for text in fixes.scripts(results, "caution"):
+            self.assertNotIn("\r", text)
+            self.assertNotIn("\u202e", text)
+            self.assertEqual(sum(l.startswith("#   [") for l in text.splitlines()), len(fixes.chosen(results, "caution")))
+
+    @unittest.skipUnless(sys.platform == "win32", "needs Windows PowerShell")
+    def test_powershell_reads_each_literal_back_as_the_name(self):
+        values = HOSTILE + ["", "plain", "\u0645\u0642\u0647\u0649", "\x1b]0;title\x07", "x\u2028y\x85z"]
+        literals = ", ".join(C.q(C.q(v)) for v in values)
+        # tokens only: string literals and [char] codes, put together in Python; nothing is evaluated
+        p = powershell(f"[Console]::OutputEncoding = [Text.Encoding]::UTF8; $i = 0; foreach ($s in @({literals})) {{ "
+                       "$t = $null; $e = $null; [Management.Automation.Language.Parser]::ParseInput($s, [ref]$t, [ref]$e) | Out-Null; "
+                       "foreach ($x in $t) { @{ i = $i; kind = \"$($x.Kind)\"; text = $x.Text; value = \"$($x.Value)\" } | "
+                       "ConvertTo-Json -Compress }; $i++ }")
+        tokens = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+        self.assertLessEqual({x["kind"] for x in tokens}, {"LParen", "RParen", "Plus", "StringLiteral", "LBracket",
+                                                            "Identifier", "RBracket", "Number", "EndOfInput"}, p.stderr)
+        self.assertEqual({x["text"] for x in tokens if x["kind"] == "Identifier"} - {"char"}, set())
+        decoded = [""] * len(values)
+        for x in tokens:
+            if x["kind"] == "StringLiteral":
+                decoded[x["i"]] += x["value"]
+            elif x["kind"] == "Number":
+                decoded[x["i"]] += chr(int(x["text"], 16))
+        self.assertEqual(decoded, values)
+
+    @unittest.skipUnless(sys.platform == "win32", "needs Windows PowerShell")
+    def test_no_name_becomes_a_command(self):
+        d = Path(tempfile.mkdtemp())
+        try:
+            a, u, _ = fixes.write(C.evaluate(hostile()), d / "harden.ps1", "caution")
+            files = ", ".join(C.q(str(f)) for f in (a, u))
+            p = powershell(f"foreach ($f in @({files})) {{ $e = $null; "
+                           "$ast = [Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$e); "
+                           "\"errors $(@($e).Count)\"; $ast.FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] }, $true) | "
+                           "ForEach-Object { $_.GetCommandName() } }")
+            lines = p.stdout.split()
+            self.assertEqual(lines.count("errors"), 2, p.stdout + p.stderr)
+            self.assertEqual(lines.count("0"), 2)
+            self.assertNotIn("Invoke-Pwned", lines)
+        finally:
+            shutil.rmtree(d)
+
+
 class Cli(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -124,6 +200,29 @@ class Cli(unittest.TestCase):
         bad = self.dir / "bad.json"
         bad.write_text("{", encoding="utf-8")
         self.assertEqual(cli("--snapshot", str(bad))[0], 2)
+
+    def test_something_else_than_a_snapshot_exits_2(self):
+        for text in ("{}", "[]", json.dumps({**hardened(), "reg": []})):
+            with self.subTest(text[:20]):
+                bad = self.dir / "bad.json"
+                bad.write_text(text, encoding="utf-8")
+                code, _, err = cli("--snapshot", str(bad))
+                self.assertEqual(code, 2)
+                self.assertIn("not a harden-check snapshot", err)
+
+    def test_powershell_that_hangs_is_a_scan_error(self):
+        with mock.patch.object(gather.subprocess, "run", side_effect=subprocess.TimeoutExpired("powershell", 180)):
+            with self.assertRaisesRegex(RuntimeError, "did not finish"):
+                gather.run_powershell("")
+
+    def test_names_cannot_steer_the_terminal(self):
+        s = hardened()
+        s["ps"]["wlan"].append({"name": "Free\x1b]0;owned\x07\x1b[2J\u202eiFiW", "auth": "open", "mode": "auto"})
+        s["ps"]["shares"].append({"name": "x\rGrade A+", "path": "D:\\\x1b[8mhidden", "type": 0})
+        out = cli("--snapshot", self.save(s), "--no-color", "--all")[1]
+        for raw in ("\x1b", "\x07", "\u202e", "\r"):
+            self.assertNotIn(raw, out)
+        self.assertIn("Free\\x1b]0;owned", out)
 
 
 @unittest.skipUnless(sys.platform == "win32", "reads a live Windows PC")
