@@ -86,8 +86,8 @@ NETBT = r"HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcp
 REG_PATHS = list(R.values())
 
 
-# control characters, Unicode line breaks and bidi controls
-_CONTROL = re.compile("([\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069])")
+# control characters, Unicode line breaks, bidi controls and lone surrogates (registry strings can hold them)
+_CONTROL = re.compile("([\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff])")
 _QUOTES = re.compile("(['\u2018\u2019\u201a\u201b])")        # PowerShell ends a single-quoted string on any of these
 
 

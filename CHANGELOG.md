@@ -19,6 +19,8 @@
   those names are now left to you, with the place to click.
 - When a step ran two native commands (two Wi-Fi profiles, two boot options), a failure in the first was
   reported as `ok`. Each netsh and bcdedit call now checks its own exit code.
+- A lone UTF-16 surrogate in a name (registry strings and paths can hold one) made `--fix` stop with a
+  `UnicodeEncodeError`; it is now written as a `[char]` code like the characters above.
 - Names in the report (Wi-Fi, shares, exclusions, programs, the Windows product name) are printed with
   control and bidi characters escaped: an escape sequence in a Wi-Fi name could retitle the terminal, clear
   the screen or hide a line, and U+202E reversed it.

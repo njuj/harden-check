@@ -116,6 +116,16 @@ class HostileNames(unittest.TestCase):
     def test_line_breaks_and_bidi_controls_become_char_codes(self):
         self.assertEqual(C.q("a\nb\u202e"), "('' + 'a' + [char]0x000a + 'b' + [char]0x202e)")
 
+    def test_lone_surrogate_is_written_as_a_char_code(self):
+        s = weak()
+        s["ps"]["wlan"].append({"name": "cafe\udc00", "auth": "open", "mode": "auto"})
+        d = Path(tempfile.mkdtemp())
+        try:
+            a, _, _ = fixes.write(C.evaluate(s), d / "harden.ps1", "caution")
+            self.assertIn("'name=cafe' + [char]0xdc00", a.read_text(encoding="utf-8-sig"))
+        finally:
+            shutil.rmtree(d)
+
     def test_names_stay_inside_the_comment_listing(self):
         results = C.evaluate(hostile())
         for text in fixes.scripts(results, "caution"):
@@ -125,7 +135,7 @@ class HostileNames(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "needs Windows PowerShell")
     def test_powershell_reads_each_literal_back_as_the_name(self):
-        values = HOSTILE + ["", "plain", "\u0645\u0642\u0647\u0649", "\x1b]0;title\x07", "x\u2028y\x85z"]
+        values = HOSTILE + ["", "plain", "\u0645\u0642\u0647\u0649", "\x1b]0;title\x07", "x\u2028y\x85z", "lone\ud800"]
         literals = ", ".join(C.q(C.q(v)) for v in values)
         # tokens only: string literals and [char] codes, put together in Python; nothing is evaluated
         p = powershell(f"[Console]::OutputEncoding = [Text.Encoding]::UTF8; $i = 0; foreach ($s in @({literals})) {{ "
