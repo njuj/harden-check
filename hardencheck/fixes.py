@@ -6,7 +6,7 @@ import datetime as dt
 from pathlib import Path
 
 from . import __version__
-from .checks import Check
+from .checks import Check, printable, q
 
 PRELUDE = r"""#Requires -RunAsAdministrator
 $ErrorActionPreference = 'Stop'
@@ -36,8 +36,8 @@ def scripts(checks: list[Check], level: str = "safe") -> tuple[str, str]:
     stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     reboot = any(c.fix.reboot for c in todo)
     head = f"# harden-check {__version__}, written {stamp}: {len(todo)} fix(es), level '{level}'.\n"
-    listing = "".join(f"#   [{c.fix.risk}] {c.title}: {c.detail}" + (f"  ({c.fix.note})" if c.fix.note else "") + "\n"
-                      for c in todo)
+    listing = "".join(printable(f"#   [{c.fix.risk}] {c.title}: {c.detail}" + (f"  ({c.fix.note})" if c.fix.note else ""))
+                      + "\n" for c in todo)
 
     apply = [head, "# Undo everything with harden-undo.ps1 (written at the same time, with the values seen then).\n",
              listing, PRELUDE,
@@ -46,7 +46,7 @@ def scripts(checks: list[Check], level: str = "safe") -> tuple[str, str]:
              "Write-Host '  ok    restore point created' -ForegroundColor Green }\n"
              "catch { Write-Host \"  note  no restore point ($($_.Exception.Message)); harden-undo.ps1 still works\" "
              "-ForegroundColor Yellow }\n"]
-    apply += [f"Step {_ps(c.title)} {_block(c.fix.apply)}\n" for c in todo]
+    apply += [f"Step {q(c.title)} {_block(c.fix.apply)}\n" for c in todo]
     tail = "Write-Host \"$script:ok applied, $script:bad failed.\""
     apply.append(tail + (" ; Write-Host 'Restart Windows to finish.' -ForegroundColor Yellow\n" if reboot else "\n"))
 
@@ -55,15 +55,11 @@ def scripts(checks: list[Check], level: str = "safe") -> tuple[str, str]:
     for c in reversed(todo):
         code = c.fix.undo.strip()
         if code.startswith("#") and "\n" not in code:
-            undo.append(f"Write-Host {_ps('  note  ' + c.title + ': ' + code.lstrip('# '))}\n")
+            undo.append(f"Write-Host {q('  note  ' + c.title + ': ' + code.lstrip('# '))}\n")
         else:
-            undo.append(f"Step {_ps(c.title)} {_block(code)}\n")
+            undo.append(f"Step {q(c.title)} {_block(code)}\n")
     undo.append(tail.replace("applied", "undone") + (" ; Write-Host 'Restart Windows to finish.' -ForegroundColor Yellow\n" if reboot else "\n"))
     return "".join(apply), "".join(undo)
-
-
-def _ps(s: str) -> str:
-    return "'" + s.replace("'", "''") + "'"
 
 
 def write(checks: list[Check], path: Path, level: str = "safe") -> tuple[Path, Path, int]:

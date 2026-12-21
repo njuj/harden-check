@@ -127,8 +127,11 @@ def read_registry(paths) -> dict:
 def run_powershell(script: str, timeout: int = 180) -> dict:
     encoded = base64.b64encode(script.encode("utf-16-le")).decode()
     exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\WindowsPowerShell\v1.0\powershell.exe")
-    p = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-                       capture_output=True, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        p = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+                           capture_output=True, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"PowerShell did not finish reading the settings in {timeout} s") from None
     text = p.stdout.decode("utf-8", "replace").lstrip("\ufeff").strip()
     line = text.splitlines()[-1] if text else ""
     try:
