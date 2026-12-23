@@ -30,8 +30,13 @@ def _console_utf8():
         os.system("")                                   # turns on ANSI colours in the classic console
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(C.printable(message))     # argparse quotes the offending argument (a file name can start with -)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="harden-check", description=__doc__.splitlines()[0])
+    ap = _Parser(prog="harden-check", description=__doc__.splitlines()[0])
     ap.add_argument("--fix", type=Path, metavar="FILE.ps1",
                     help="write the fixes to FILE.ps1 and the undo to FILE-undo.ps1 (nothing is changed until you run it)")
     ap.add_argument("--level", choices=["safe", "caution"], default="safe",
