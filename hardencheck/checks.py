@@ -12,6 +12,7 @@ import ipaddress
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from itertools import groupby
 
 SEVERITIES = ("critical", "high", "medium", "low")
 PENALTY = {"critical": 25, "high": 12, "medium": 6, "low": 2}
@@ -87,23 +88,32 @@ NETBT = r"HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcp
 REG_PATHS = list(R.values())
 
 
-# control characters, Unicode line breaks, bidi controls and lone surrogates (registry strings can hold them)
-_CONTROL = re.compile("([\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff])")
 _QUOTES = re.compile("(['\u2018\u2019\u201a\u201b])")        # PowerShell ends a single-quoted string on any of these
+_CANDIDATE = re.compile("[^\x20-\x7e]")       # printable ASCII is never unsafe: only the rest is looked up
+_UNPRINTABLE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))   # Cn: unassigned in this Python's Unicode
+
+
+def _hidden(c: str) -> bool:
+    return not " " <= c <= "~" and unicodedata.category(c) in _UNPRINTABLE
+
+
+def _ps_chars(c: str) -> list[str]:
+    """One character as [char] codes. [char] holds one UTF-16 unit, so above U+FFFF (tag characters, unassigned
+    planes) it is the surrogate pair, as PowerShell stores the string; no method call, only casts of numbers."""
+    units = c.encode("utf-16-le", "surrogatepass")
+    return [f"[char]0x{int.from_bytes(units[i:i + 2], 'little'):04x}" for i in range(0, len(units), 2)]
 
 
 def q(s) -> str:
-    """A PowerShell single-quoted literal. Control and bidi characters are written as [char] codes, so a value
-    stays on its line and the script reads the way it runs."""
-    s = str(s)
-    if not _CONTROL.search(s):
-        return "'" + _QUOTES.sub(r"\1\1", s) + "'"
-    return "(" + " + ".join(["''"] + [f"[char]0x{ord(p):04x}" if _CONTROL.fullmatch(p) else q(p)
-                                      for p in _CONTROL.split(s) if p]) + ")"
-
-
-_CANDIDATE = re.compile("[^\x20-\x7e]")       # printable ASCII is never unsafe: only the rest is looked up
-_UNPRINTABLE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))   # Cn: unassigned in this Python's Unicode
+    """A PowerShell single-quoted literal. Every character printable() escapes (controls, line breaks, bidi,
+    zero-width and tag characters, unassigned code points, lone surrogates) is written as [char] codes, so a value
+    stays on its line, nothing in the script is invisible, and the string is still exactly the name on the PC."""
+    pieces = [p for hidden, run in groupby(str(s), _hidden)
+              for p in ([u for c in run for u in _ps_chars(c)] if hidden
+                        else ["'" + _QUOTES.sub(r"\1\1", "".join(run)) + "'"])]
+    if len(pieces) == 1 and pieces[0].startswith("'"):
+        return pieces[0]
+    return "(" + " + ".join(["''", *pieces]) + ")" if pieces else "''"
 
 
 def _escape(m: re.Match) -> str:

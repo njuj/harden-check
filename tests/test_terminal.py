@@ -6,6 +6,7 @@ are only parsed by PowerShell, never run. Each test fails before this change, wh
 characters (U+E0000-E007F), zero-width characters and U+00AD reached the terminal and the script comments raw,
 and the error naming a snapshot file was not escaped at all."""
 
+import base64
 import json
 import os
 import shutil
@@ -118,6 +119,8 @@ class ScriptComments(unittest.TestCase):
             comments = [line for line in text.splitlines() if line.startswith("#")]
             self.assertEqual(raw_unsafe("\n".join(comments)), [])
             self.assertEqual(sum(line.startswith("#   [") for line in comments), len(fixes.chosen(results, "caution")))
+            # the code lines too: every hidden character of a name is a [char] code there (L4), none is raw
+            self.assertEqual(raw_unsafe("\n".join(line for line in text.splitlines() if not line.startswith("#"))), [])
         if sys.platform != "win32" or not shutil.which("powershell"):
             return                                       # the parse below needs Windows PowerShell
         d = Path(tempfile.mkdtemp())
@@ -133,6 +136,51 @@ class ScriptComments(unittest.TestCase):
         self.assertEqual(words.count("errors"), 2, p.stdout + p.stderr)
         self.assertEqual([words[i + 1] for i, w in enumerate(words) if w == "errors"], ["0", "0"])
         self.assertNotIn("Invoke-Pwned", words)
+
+
+class ScriptLiterals(unittest.TestCase):
+    """q() writes every character printable() escapes as [char] codes (review L4): before, tag, zero-width, U+00AD,
+    other format and unassigned characters stayed raw inside the quoted literal, invisible to a reviewer."""
+
+    NAMES = [raw for raw, _ in HOSTILE] + NEW + ["soft\xadhy", "mongol\u180e arab\u0600\u06dd", "anno\ufff9x\ufffb",
+                                                "wj\u2060", "\ud83d\ude00 a pair as two units", ""] + ORDINARY
+
+    def test_hidden_characters_become_char_codes(self):
+        self.assertEqual(C.q("soft\xadhy"), "('' + 'soft' + [char]0x00ad + 'hy')")
+        self.assertEqual(C.q("x\U000e0041"), "('' + 'x' + [char]0xdb40 + [char]0xdc41)")    # UTF-16, as PowerShell
+        self.assertEqual(C.q("a\u2065\u0378b"), "('' + 'a' + [char]0x2065 + [char]0x0378 + 'b')")
+        self.assertEqual(C.q("\U0001f600 \u0645 \ue000"), "'\U0001f600 \u0645 \ue000'")     # visible: stays as it is
+        for name in self.NAMES:
+            with self.subTest(name=ascii(name)):
+                self.assertEqual(raw_unsafe(C.q(name), ""), [])
+
+    def test_every_code_point_printable_escapes_is_a_char_code(self):
+        bad = [f"U+{n:04X}" for n in range(0x110000) if unicodedata.category(chr(n)) in UNSAFE
+               and raw_unsafe(C.q("a" + chr(n)), "")]
+        self.assertEqual(bad, [])
+
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("powershell"), "needs Windows PowerShell")
+    def test_powershell_reads_each_literal_back_byte_for_byte(self):
+        # tokens only: string literals and [char] casts of numbers, put together in Python; nothing is evaluated
+        literals = ", ".join(C.q(C.q(v)) for v in self.NAMES)
+        p = powershell(f"[Console]::OutputEncoding = [Text.Encoding]::UTF8; $i = 0; foreach ($s in @({literals})) {{ "
+                       "$t = $null; $e = $null; [Management.Automation.Language.Parser]::ParseInput($s, [ref]$t, [ref]$e) | Out-Null; "
+                       "if (@($e).Count) { \"parse error in $i\" }; "
+                       "foreach ($x in $t) { @{ i = $i; kind = \"$($x.Kind)\"; text = $x.Text; "
+                       "value = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(\"$($x.Value)\")) } | "
+                       "ConvertTo-Json -Compress }; $i++ }")
+        self.assertNotIn("parse error", p.stdout)
+        tokens = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+        self.assertLessEqual({x["kind"] for x in tokens}, {"LParen", "RParen", "Plus", "StringLiteral", "LBracket",
+                                                            "Identifier", "RBracket", "Number", "EndOfInput"}, p.stderr)
+        self.assertEqual({x["text"] for x in tokens if x["kind"] == "Identifier"}, {"char"})
+        decoded = [b""] * len(self.NAMES)                # UTF-16LE, PowerShell's own form of the string
+        for x in tokens:
+            if x["kind"] == "StringLiteral":
+                decoded[x["i"]] += base64.b64decode(x["value"])
+            elif x["kind"] == "Number":
+                decoded[x["i"]] += int(x["text"], 16).to_bytes(2, "little")
+        self.assertEqual(decoded, [v.encode("utf-16-le", "surrogatepass") for v in self.NAMES])
 
 
 class UnexpectedError(unittest.TestCase):

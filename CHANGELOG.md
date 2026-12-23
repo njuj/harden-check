@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- Tag characters (U+E0000-E007F), zero-width characters, U+00AD, other format characters and unassigned code
+  points in a name stayed raw inside the quoted literals of `harden.ps1` and `harden-undo.ps1`: not an
+  injection, but invisible to someone reading the script before running it as administrator. Every character
+  the terminal output escapes is now written as a `[char]` code (above U+FFFF as its UTF-16 pair), and the
+  string is still exactly the name on the PC.
+
 ## 0.3.0
 
 ### Security

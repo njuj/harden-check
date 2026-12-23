@@ -126,7 +126,9 @@ Exit codes: `0` no high or critical failure, `1` a high or critical check failed
   at once. Nothing changes until you run `harden.ps1` yourself.
 - **Names can't become code.** Wi-Fi names, exclusions, firewall rule and profile names and registry strings go
   into the scripts as single-quoted literals, with every quote character PowerShell ends a string on (' and U+2018
-  to U+201B) doubled, and control, line-break and bidi characters and lone surrogates written as `[char]` codes.
+  to U+201B) doubled, and control, line-break, bidi, zero-width, tag and other format characters, unassigned code
+  points and lone surrogates written as `[char]` codes (above U+FFFF as the UTF-16 pair), so nothing in a script
+  is invisible and each value is still exactly the name on the PC.
   Wildcard characters in firewall rule names are escaped, so a rule named `*` can't stand for all of them. A Wi-Fi
   name with a `"` (or ending in `\`) can't be passed to netsh intact from Windows PowerShell 5.1; it is left to
   you, with the place to click.
