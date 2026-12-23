@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from . import __version__, checks as C, fixes
@@ -124,6 +125,15 @@ def to_json(snap, results) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote the input); 2, as 1 means findings
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(C.printable(line), file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     _console_utf8()
     args = build_parser().parse_args(argv)
     started = time.perf_counter()

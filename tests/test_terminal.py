@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unicodedata
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from hardencheck import checks as C, fixes
@@ -132,6 +133,21 @@ class ScriptComments(unittest.TestCase):
         self.assertEqual(words.count("errors"), 2, p.stdout + p.stderr)
         self.assertEqual([words[i + 1] for i, w in enumerate(words) if w == "errors"], ["0", "0"])
         self.assertNotIn("Invoke-Pwned", words)
+
+
+class UnexpectedError(unittest.TestCase):
+    def test_the_traceback_of_an_unexpected_error_is_escaped(self):
+        bad = "".join(raw for raw, _ in HOSTILE)
+        shown = "".join(s for _, s in HOSTILE)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "snap.json"
+            p.write_text(json.dumps(hardened()), encoding="utf-8")
+            with mock.patch("hardencheck.checks.evaluate", side_effect=RuntimeError("boom " + bad)):
+                code, _, err = cli("--snapshot", str(p), "--no-color")
+        self.assertEqual(code, 2)                    # the tool's own error code: 1 means findings
+        self.assertTrue(err.startswith("Traceback (most recent call last):"))
+        self.assertIn("\nRuntimeError: boom " + shown + "\n", err)
+        self.assertEqual(raw_unsafe(err), [])
 
 
 if __name__ == "__main__":
