@@ -117,7 +117,9 @@ python -m hardencheck --json                # machine-readable
 `--save-snapshot FILE` keeps what was read and `--snapshot FILE` grades it later (or on another machine). A
 snapshot holds your user folder paths and DNS servers: don't post it publicly.
 
-Exit codes: `0` no high or critical failure, `1` a high or critical check failed, `2` could not scan.
+Exit codes: `0` no high or critical failure, `1` a high or critical check failed, `2` could not scan (PowerShell
+could not read the settings, or the `--snapshot` file is missing or not a snapshot), a bad option, or an
+unexpected error (its traceback, escaped, on stderr).
 
 ## Safety and limits
 
@@ -138,7 +140,10 @@ Exit codes: `0` no high or critical failure, `1` a high or critical check failed
   read, or a Defender setting Defender didn't report puts the check under NOT READ, with no fix. Defender
   exclusions are only read elevated.
 - **The report escapes control and bidi characters** in anything read from the PC, so a Wi-Fi or share name
-  can't move the cursor, retitle the terminal or reverse a line. `--json` escapes everything outside ASCII.
+  can't move the cursor, retitle the terminal or reverse a line. Escaping goes by Unicode category: every
+  control, format (bidi, zero-width, tag characters), line or paragraph separator, lone surrogate and code point
+  unassigned in the running Python's Unicode; private-use characters are not escaped. `--json` escapes
+  everything outside ASCII.
 
 Known limits: the undo removes a registry value the fix added but not a key it had to create (an empty
 policy key stays); registry values are written back as DWORD or string (all values the fixes touch had one
@@ -158,7 +163,7 @@ that check, at the right severity, with the right fix level. Also undo values (o
 removed again, user settings written to the scanned user's hive even when an admin account runs the script),
 values the scan could not read, hostile names (PowerShell's own parser must find no command in them and read
 each literal back as the original name; nothing is run), the command line, and a live scan on Windows. CI runs
-them on Ubuntu and Windows (Python 3.10 and 3.13), plus the apply-and-undo round trip above.
+them on Ubuntu and Windows (Python 3.10, 3.13 and 3.15), plus the apply-and-undo round trip above.
 
 ## License
 
