@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import ipaddress
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 SEVERITIES = ("critical", "high", "medium", "low")
@@ -101,9 +102,20 @@ def q(s) -> str:
                                       for p in _CONTROL.split(s) if p]) + ")"
 
 
+_CANDIDATE = re.compile("[^\x20-\x7e]")       # printable ASCII is never unsafe: only the rest is looked up
+_UNPRINTABLE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))   # Cn: unassigned in this Python's Unicode
+
+
+def _escape(m: re.Match) -> str:
+    c = m.group()
+    return c.encode("unicode_escape").decode() if unicodedata.category(c) in _UNPRINTABLE else c
+
+
 def printable(s) -> str:
-    """Text read from the PC with control and bidi characters escaped, for the terminal and script comments."""
-    return _CONTROL.sub(lambda m: m.group().encode("unicode_escape").decode(), str(s))
+    """Text read from the PC with control and bidi characters escaped, for the terminal and script comments: by
+    Unicode category (Cc, Cf with zero-width and tag characters, Zl, Zp, lone surrogates Cs, unassigned Cn), not a
+    list."""
+    return _CANDIDATE.sub(_escape, str(s))
 
 
 class Unreadable(Exception):

@@ -136,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             from . import gather
             snap = gather.snapshot()
     except (OSError, RuntimeError, ValueError) as e:
-        print(f"harden-check: {e}", file=sys.stderr)
+        print(f"harden-check: {C.printable(e)}", file=sys.stderr)       # names the snapshot file, or PowerShell's error
         return 2
     if args.save_snapshot:
         args.save_snapshot.write_text(json.dumps(snap, indent=1), encoding="utf-8")
