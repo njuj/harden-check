@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from . import __version__, checks as C, fixes
@@ -29,8 +30,13 @@ def _console_utf8():
         os.system("")                                   # turns on ANSI colours in the classic console
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(C.printable(message))     # argparse quotes the offending argument (a file name can start with -)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="harden-check", description=__doc__.splitlines()[0])
+    ap = _Parser(prog="harden-check", description=__doc__.splitlines()[0])
     ap.add_argument("--fix", type=Path, metavar="FILE.ps1",
                     help="write the fixes to FILE.ps1 and the undo to FILE-undo.ps1 (nothing is changed until you run it)")
     ap.add_argument("--level", choices=["safe", "caution"], default="safe",
@@ -124,6 +130,15 @@ def to_json(snap, results) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote the input); 2, as 1 means findings
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(C.printable(line), file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     _console_utf8()
     args = build_parser().parse_args(argv)
     started = time.perf_counter()
@@ -136,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
             from . import gather
             snap = gather.snapshot()
     except (OSError, RuntimeError, ValueError) as e:
-        print(f"harden-check: {e}", file=sys.stderr)
+        print(f"harden-check: {C.printable(e)}", file=sys.stderr)       # names the snapshot file, or PowerShell's error
         return 2
     if args.save_snapshot:
         args.save_snapshot.write_text(json.dumps(snap, indent=1), encoding="utf-8")
