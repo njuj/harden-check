@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 ### Changed
 - **Breaking for scripts that read the exit code:** an unexpected error ended with Python's exit code 1, which reads
